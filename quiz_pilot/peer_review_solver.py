@@ -94,16 +94,9 @@ class PeerReviewManager:
     def set_page(self, page):
         self.page = page
 
-    def detect_peer_task(self, url: str = "", text: str = "") -> Dict[str, Any]:
-        """Detect if the current page is a peer submission or review task."""
-        if not url and self.page:
-            url = getattr(self.page, "url", "")
-        if not text and self.page:
-            try:
-                text = self.page.evaluate("() => document.body.innerText")
-            except Exception:
-                text = ""
-
+    @staticmethod
+    def _classify_peer_task(url: str, text: str) -> Dict[str, Any]:
+        """Classify peer task mode and remaining reviews from URL and page text."""
         is_peer = "/peer/" in url or "peer-graded" in text.lower() or "peer-options" in text.lower()
         if not is_peer:
             return {"is_peer": False, "mode": None, "reviews_left": 0}
@@ -123,6 +116,30 @@ class PeerReviewManager:
             "url": url,
             "reviews_left": reviews_left
         }
+
+    def detect_peer_task(self, url: str = "", text: str = "") -> Dict[str, Any]:
+        """Detect if the current page is a peer submission or review task."""
+        if not url and self.page:
+            url = getattr(self.page, "url", "")
+        if not text and self.page:
+            if asyncio.iscoroutinefunction(getattr(self.page, "evaluate", None)):
+                return self.detect_peer_task_async(url=url, text=text)
+            try:
+                text = self.page.evaluate("() => document.body.innerText")
+            except Exception:
+                text = ""
+        return self._classify_peer_task(url, text or "")
+
+    async def detect_peer_task_async(self, url: str = "", text: str = "") -> Dict[str, Any]:
+        """Async variant of detect_peer_task for Playwright async pages."""
+        if not url and self.page:
+            url = getattr(self.page, "url", "")
+        if not text and self.page:
+            try:
+                text = await self.page.evaluate("() => document.body.innerText")
+            except Exception:
+                text = ""
+        return self._classify_peer_task(url, text or "")
 
     def submit_peer_assignment(
         self,

@@ -8,6 +8,7 @@ Executes quiz attempts in ~300ms.
 import time
 import httpx
 from typing import Dict, Any, List, Optional
+from quiz_pilot.rate_limit import is_rate_limited_response
 
 class CourseraDirectAPI:
     """Communicates directly with Coursera's OnDemand Assessment API."""
@@ -58,7 +59,12 @@ class CourseraDirectAPI:
             resp = await client.get(url, headers=self._get_headers())
             if resp.status_code == 200:
                 return resp.json()
-            return {"error": f"HTTP {resp.status_code}", "body": resp.text}
+            rl = is_rate_limited_response(resp.status_code, resp.text)
+            out = {"error": f"HTTP {resp.status_code}", "body": resp.text}
+            if rl:
+                out["rate_limited"] = True
+                out["protection_reason"] = rl
+            return out
 
     async def submit_answers(
         self,
@@ -79,7 +85,12 @@ class CourseraDirectAPI:
             resp = await client.post(url, headers=self._get_headers(), json=payload)
             if resp.status_code in (200, 201):
                 return {"success": True, "data": resp.json()}
-            return {"success": False, "status_code": resp.status_code, "body": resp.text}
+            rl = is_rate_limited_response(resp.status_code, resp.text)
+            out = {"success": False, "status_code": resp.status_code, "body": resp.text}
+            if rl:
+                out["rate_limited"] = True
+                out["protection_reason"] = rl
+            return out
 
     async def get_grade_feedback(self, submission_id: str) -> Dict[str, Any]:
         """Polls grade feedback directly via API."""
@@ -88,4 +99,9 @@ class CourseraDirectAPI:
             resp = await client.get(url, headers=self._get_headers())
             if resp.status_code == 200:
                 return resp.json()
-            return {"error": f"HTTP {resp.status_code}"}
+            rl = is_rate_limited_response(resp.status_code, resp.text)
+            out = {"error": f"HTTP {resp.status_code}"}
+            if rl:
+                out["rate_limited"] = True
+                out["protection_reason"] = rl
+            return out

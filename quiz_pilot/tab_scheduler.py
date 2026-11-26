@@ -16,6 +16,7 @@ from playwright.async_api import async_playwright, Page, Browser
 from quiz_pilot.lms_adapters import get_lms_adapter
 from quiz_pilot.attempt_protector import FastAttemptManager
 from quiz_pilot.browser_launcher import ensure_browser_visible_once
+from quiz_pilot.rate_limit import check_page_rate_limited
 
 logger = logging.getLogger("quiz_pilot.tab_scheduler")
 
@@ -46,10 +47,20 @@ class AsyncTabScheduler:
     """
     Asynchronous Concurrent Multi-Tab Scheduler for Autonomous Assessment Automation.
     """
-    def __init__(self, cdp_url: str = "http://127.0.0.1:9222", max_concurrency: int = 4):
+    def __init__(
+        self,
+        cdp_url: str = "http://127.0.0.1:9222",
+        max_concurrency: int = 4,
+        rate_limit_cooldown: float = 15.0,
+        sequential_item_delay: float = 1.5,
+    ):
         self.cdp_url = cdp_url
         self.max_concurrency = max_concurrency
+        self.rate_limit_cooldown = rate_limit_cooldown
+        self.sequential_item_delay = sequential_item_delay
         self.attempt_mgr = FastAttemptManager()
+        self.execution_mode = "parallel" if max_concurrency > 1 else "sequential"
+        self.rate_limited_assignments: List[Dict[str, Any]] = []
 
     @staticmethod
     def is_assessment_page(page: Page) -> bool:
@@ -170,6 +181,12 @@ class AsyncTabScheduler:
                 
                 result["questions_count"] = len(questions)
                 if not questions:
+                    rl = await check_page_rate_limited(page)
+                    if rl:
+                        result["status"] = "RATE_LIMITED"
+                        result["rate_limited"] = True
+                        result["protection_reason"] = rl["reason"]
+                        return result
                     result["status"] = "NO_QUESTIONS_FOUND"
                     return result
 
@@ -316,6 +333,56 @@ class AsyncTabScheduler:
 
             return result
 
+    async def _fallback_retry_rate_limited_tabs(
+        self,
+        tabs: List[Page],
+        results: List[Dict[str, Any]],
+        expected_urls: List[str],
+        answer_generator: Optional[Callable[[List[Dict[str, Any]]], Dict[int, Any]]] = None,
+        auto_submit: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Record rate-limited tabs and retry them sequentially (concurrency=1)."""
+        rl_entries = [r for r in results if r.get("rate_limited") or r.get("status") == "RATE_LIMITED"]
+        if not rl_entries:
+            return results
+
+        self.execution_mode = "sequential_fallback"
+        self.max_concurrency = 1
+        for r in rl_entries:
+            entry = {
+                "title": r.get("title", ""),
+                "url": r.get("url", ""),
+                "reason": r.get("protection_reason", "too-many-requests"),
+            }
+            if entry not in self.rate_limited_assignments:
+                self.rate_limited_assignments.append(entry)
+
+        if self.rate_limit_cooldown > 0:
+            await asyncio.sleep(self.rate_limit_cooldown)
+
+        seq_sem = asyncio.Semaphore(1)
+        rl_indices = {r.get("tab_index") for r in rl_entries}
+        updated = list(results)
+        for pos, res in enumerate(updated):
+            if res.get("tab_index") not in rl_indices:
+                continue
+            tab_idx = res["tab_index"]
+            if self.sequential_item_delay > 0:
+                await asyncio.sleep(self.sequential_item_delay)
+            try:
+                await tabs[tab_idx].goto(expected_urls[tab_idx], wait_until="domcontentloaded")
+            except Exception:
+                pass
+            updated[pos] = await self._process_single_tab(
+                page=tabs[tab_idx],
+                tab_index=tab_idx,
+                semaphore=seq_sem,
+                answer_generator=answer_generator,
+                auto_submit=auto_submit,
+                expected_url=expected_urls[tab_idx],
+            )
+        return updated
+
     async def run_parallel_batch(
         self,
         answer_generator: Optional[Callable[[List[Dict[str, Any]]], Dict[int, Any]]] = None,
@@ -340,6 +407,7 @@ class AsyncTabScheduler:
                     "message": "No open assessment or quiz tabs found."
                 }
 
+            expected_urls = [tab.url for tab in tabs]
             semaphore = asyncio.Semaphore(self.max_concurrency)
             tasks = [
                 self._process_single_tab(
@@ -348,13 +416,20 @@ class AsyncTabScheduler:
                     semaphore=semaphore,
                     answer_generator=answer_generator,
                     auto_submit=auto_submit,
-                    expected_url=tab.url
+                    expected_url=expected_urls[idx]
                 )
                 for idx, tab in enumerate(tabs)
             ]
 
             results = await asyncio.gather(*tasks, return_exceptions=False)
-            
+            results = await self._fallback_retry_rate_limited_tabs(
+                tabs=tabs,
+                results=results,
+                expected_urls=expected_urls,
+                answer_generator=answer_generator,
+                auto_submit=auto_submit,
+            )
+
             passed_count = sum(1 for r in results if r.get("passed"))
             # Per-quiz cleanup ONLY: purge each passed quiz's own cache files.
             # (Previously purge_all() fired when ANY tab passed, wiping the
@@ -369,6 +444,9 @@ class AsyncTabScheduler:
                 "total_tabs": len(tabs),
                 "passed_count": passed_count,
                 "concurrency": self.max_concurrency,
+                "execution_mode": self.execution_mode,
+                "switched_to_sequential": self.execution_mode == "sequential_fallback",
+                "rate_limited_assignments": list(self.rate_limited_assignments),
                 "results": results
             }
 
@@ -422,11 +500,20 @@ class AsyncTabScheduler:
             ]
 
             results = await asyncio.gather(*tasks, return_exceptions=False)
+            results = await self._fallback_retry_rate_limited_tabs(
+                tabs=created_pages,
+                results=results,
+                expected_urls=urls,
+                auto_submit=auto_submit,
+            )
             passed_count = sum(1 for r in results if r.get("passed"))
             return {
                 "total_tabs": len(created_pages),
                 "passed_count": passed_count,
                 "concurrency": self.max_concurrency,
+                "execution_mode": self.execution_mode,
+                "switched_to_sequential": self.execution_mode == "sequential_fallback",
+                "rate_limited_assignments": list(self.rate_limited_assignments),
                 "results": results
             }
 

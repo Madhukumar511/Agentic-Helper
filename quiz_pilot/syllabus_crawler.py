@@ -7,12 +7,15 @@ extracting status, grade weights, and URLs to generate a zero-touch execution pl
 import re
 import asyncio
 from typing import List, Dict, Any, Optional
+from quiz_pilot.rate_limit import check_page_rate_limited
 
 class SyllabusCrawler:
     """Crawls Coursera and LMS syllabi to extract complete assessment queues."""
 
-    def __init__(self, page=None):
+    def __init__(self, page=None, rate_limit_cooldown: float = 10.0):
         self.page = page
+        self.rate_limit_cooldown = rate_limit_cooldown
+        self.last_rate_limit: Optional[Dict[str, Any]] = None
 
     def set_page(self, page):
         self.page = page
@@ -43,10 +46,60 @@ class SyllabusCrawler:
         # Wait reactively for assignments table or links to render
         try:
             await self.page.wait_for_selector("a[href*='/assignment-submission/'], a[href*='/exam/'], a[href*='/quiz/'], [class*='css-1qd65r'], div[role='row'], table, div[role='table'], [data-testid='grade-item']", timeout=15000)
+            await self.page.wait_for_function(
+                "() => document.body && !document.body.innerText.includes('Loading...') && (document.body.innerText.includes('Passed') || document.body.innerText.includes('Due') || document.body.innerText.includes('Submitted') || document.body.innerText.includes('%'))",
+                timeout=10000,
+            )
+            await asyncio.sleep(0.5)
         except Exception:
             await asyncio.sleep(2.0)
 
-        items = await self.page.evaluate('''() => {
+        items = await self._extract_assignments_from_page()
+        rl_info = None
+        if not items:
+            rl = await check_page_rate_limited(self.page)
+            if rl:
+                self.last_rate_limit = {"url": target_url, "course_slug": course_slug, "reason": rl["reason"]}
+                if self.rate_limit_cooldown > 0:
+                    await asyncio.sleep(self.rate_limit_cooldown)
+                try:
+                    await self.page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+                    await asyncio.sleep(1.5)
+                except Exception:
+                    pass
+                items = await self._extract_assignments_from_page()
+                if not items:
+                    rl2 = await check_page_rate_limited(self.page)
+                    if rl2:
+                        rl_info = rl2
+
+        # Deduplicate items by title
+        deduped = []
+        seen_titles = set()
+        for it in items:
+            t = it.get("title", "").strip()
+            if t and t not in seen_titles:
+                seen_titles.add(t)
+                deduped.append(it)
+
+        incomplete = [it for it in deduped if it["status"] not in ("passed", "submitted")]
+
+        out = {
+            "course_slug": course_slug,
+            "total_items": len(deduped),
+            "completed_count": len(deduped) - len(incomplete),
+            "pending_count": len(incomplete),
+            "all_items": deduped,
+            "execution_plan": incomplete
+        }
+        if rl_info:
+            out["rate_limited"] = True
+            out["rate_limit_reason"] = rl_info["reason"]
+        return out
+
+    async def _extract_assignments_from_page(self) -> List[Dict[str, Any]]:
+        """Evaluate DOM rows on the current assignments page."""
+        return await self.page.evaluate('''() => {
             const results = [];
             const rows = Array.from(document.querySelectorAll('tr, div[role="row"], div[data-testid*="assignment"]'));
             
@@ -77,7 +130,7 @@ class SyllabusCrawler:
                 let status = 'not_attempted';
                 if (/\bpassed\b/i.test(text) || /\bsuccess\b/i.test(text)) {
                     status = 'passed';
-                } else if (/submitted/i.test(text)) {
+                } else if (/submitted/i.test(text) || /\\b(\\d+)\\/\\1\\s*reviewed\\b/i.test(text)) {
                     status = 'submitted';
                 }
                 
@@ -100,26 +153,6 @@ class SyllabusCrawler:
             });
             return results;
         }''')
-
-        # Deduplicate items by title
-        deduped = []
-        seen_titles = set()
-        for it in items:
-            t = it.get("title", "").strip()
-            if t and t not in seen_titles:
-                seen_titles.add(t)
-                deduped.append(it)
-
-        incomplete = [it for it in deduped if it["status"] not in ("passed", "submitted")]
-
-        return {
-            "course_slug": course_slug,
-            "total_items": len(deduped),
-            "completed_count": len(deduped) - len(incomplete),
-            "pending_count": len(incomplete),
-            "all_items": deduped,
-            "execution_plan": incomplete
-        }
 
     async def crawl_specialization_courses(self, spec_slug_or_url: str) -> List[Dict[str, str]]:
         """
@@ -147,7 +180,24 @@ class SyllabusCrawler:
         except Exception:
             await asyncio.sleep(1.0)
 
-        courses = await self.page.evaluate('''() => {
+        courses = await self._extract_spec_courses_from_page()
+        if not courses:
+            rl = await check_page_rate_limited(self.page)
+            if rl:
+                self.last_rate_limit = {"url": target_url, "reason": rl["reason"]}
+                if self.rate_limit_cooldown > 0:
+                    await asyncio.sleep(self.rate_limit_cooldown)
+                try:
+                    await self.page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+                    await self.page.wait_for_selector("a[href*=\"/learn/\"], h3", timeout=6000)
+                except Exception:
+                    await asyncio.sleep(1.0)
+                courses = await self._extract_spec_courses_from_page()
+        return courses
+
+    async def _extract_spec_courses_from_page(self) -> List[Dict[str, str]]:
+        """Evaluate course links on the current specialization page."""
+        return await self.page.evaluate('''() => {
             const courseLinks = Array.from(document.querySelectorAll('a[href*="/learn/"]'));
             const results = [];
             const seen = new Set();
@@ -171,4 +221,3 @@ class SyllabusCrawler:
             });
             return results;
         }''')
-        return courses

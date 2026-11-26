@@ -21,6 +21,7 @@ from quiz_pilot.programming_solver import ProgrammingAssignmentManager
 from quiz_pilot.lms_adapters import get_lms_adapter
 from quiz_pilot.attempt_protector import FastAttemptManager
 from quiz_pilot.browser_launcher import ensure_browser_visible_once
+from quiz_pilot.rate_limit import check_page_rate_limited
 
 async def _dedicated_page(context, url_hint: str):
     """Returns a page this orchestrator may safely navigate: an existing page
@@ -100,10 +101,20 @@ async def _loop_until_complete(items, run_one, verify_one, max_passes: int = 3):
 class CourseOrchestrator:
     """End-to-end autonomous course execution engine."""
 
-    def __init__(self, cdp_url: str = "http://127.0.0.1:9222", max_concurrency: int = 4):
+    def __init__(
+        self,
+        cdp_url: str = "http://127.0.0.1:9222",
+        max_concurrency: int = 4,
+        rate_limit_cooldown: float = 15.0,
+        sequential_item_delay: float = 1.5,
+    ):
         self.cdp_url = cdp_url
         self.max_concurrency = max_concurrency
+        self.rate_limit_cooldown = rate_limit_cooldown
+        self.sequential_item_delay = sequential_item_delay
         self.attempt_mgr = FastAttemptManager()
+        self.execution_mode = "parallel" if max_concurrency > 1 else "sequential"
+        self.rate_limited_assignments: List[Dict[str, Any]] = []
         # Attempt policy registry, per quiz, for THIS run (across courses
         # and specialization passes): {"attempts": n, "passed": bool}.
         # PASS is final - never retaken to improve a score. FAIL means
@@ -111,6 +122,20 @@ class CourseOrchestrator:
         # certificate). The 10-attempt cap is only an infinite-loop
         # guard; Coursera's own attempt limits may stop it sooner.
         self._run_quiz_outcomes = {}
+
+    def _record_rate_limit(self, title: str, url: str, reason: str, course_url: str = "") -> None:
+        """Record which assignment/URL triggered Coursera protection (deduplicated)."""
+        entry = {
+            "title": title,
+            "url": url,
+            "reason": reason,
+        }
+        if course_url:
+            entry["course_url"] = course_url
+        for existing in self.rate_limited_assignments:
+            if existing.get("url") == url and existing.get("title") == title:
+                return
+        self.rate_limited_assignments.append(entry)
 
     @staticmethod
     def _extract_questions_from_api_data(api_data: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -174,6 +199,18 @@ class CourseOrchestrator:
         except Exception:
             await asyncio.sleep(1.0)
 
+        rl = await check_page_rate_limited(page)
+        if rl:
+            self._record_rate_limit(item_title, item_url, rl["reason"], item.get("_course_url", ""))
+            return {
+                "title": item_title,
+                "type": item_type,
+                "url": item_url,
+                "status": "rate_limited",
+                "rate_limited": True,
+                "protection_reason": rl["reason"],
+            }
+
         item_res = {
             "title": item_title,
             "type": item_type,
@@ -210,6 +247,10 @@ class CourseOrchestrator:
                     }''')
                     if assessment_id:
                         api_data = await direct_api.fetch_assessment(assessment_id)
+                        if api_data and api_data.get("rate_limited"):
+                            self._record_rate_limit(item_title, item_url, api_data.get("protection_reason", "http-429"), item.get("_course_url", ""))
+                            item_res["api_rate_limited"] = True
+                            item_res["protection_reason"] = api_data.get("protection_reason", "http-429")
                         if api_data and not api_data.get("error"):
                             api_questions = self._extract_questions_from_api_data(api_data)
                             if api_questions:
@@ -225,6 +266,10 @@ class CourseOrchestrator:
 
                                     if parts_payload:
                                         sub_res = await direct_api.submit_answers(assessment_id, parts_payload)
+                                        if sub_res and sub_res.get("rate_limited"):
+                                            self._record_rate_limit(item_title, item_url, sub_res.get("protection_reason", "http-429"), item.get("_course_url", ""))
+                                            item_res["api_rate_limited"] = True
+                                            item_res["protection_reason"] = sub_res.get("protection_reason", "http-429")
                                         if sub_res and sub_res.get("success"):
                                             submission_id = (
                                                 sub_res.get("data", {}).get("id")
@@ -284,6 +329,18 @@ class CourseOrchestrator:
             # 2. DOM-based execution fallback via unified async LMS adapter
             adapter = get_lms_adapter(page)
             questions = await adapter.extract_questions_async()
+            if not questions:
+                rl = await check_page_rate_limited(page)
+                if rl:
+                    self._record_rate_limit(item_title, item_url, rl["reason"], item.get("_course_url", ""))
+                    item_res["status"] = "rate_limited"
+                    item_res["rate_limited"] = True
+                    item_res["protection_reason"] = rl["reason"]
+                    return item_res
+                if item_res.get("api_rate_limited"):
+                    item_res["status"] = "rate_limited"
+                    item_res["rate_limited"] = True
+                    return item_res
             if questions:
                 answers = self.attempt_mgr.get_retry_answers(questions, quiz_id=item_title)
                 # NO GUESSING: unknown questions stay UNANSWERED and are
@@ -411,6 +468,40 @@ class CourseOrchestrator:
 
         return item_res
 
+    @staticmethod
+    def _is_rate_limited_result(res: Dict[str, Any]) -> bool:
+        return bool(
+            isinstance(res, dict)
+            and (res.get("rate_limited") or res.get("status") == "rate_limited")
+        )
+
+    def _switch_to_sequential_mode(self) -> None:
+        """Switch orchestrator from parallel multi-tab mode to single-tab sequential mode."""
+        self.execution_mode = "sequential_fallback"
+        self.max_concurrency = 1
+
+    async def _run_items_sequentially(self, page, items, direct_api=None):
+        """Run items one-by-one on a single page with optional pacing and rate-limit retry."""
+        seq_results = []
+        for idx, item in enumerate(items):
+            if idx > 0 and self.sequential_item_delay > 0 and self.execution_mode == "sequential_fallback":
+                await asyncio.sleep(self.sequential_item_delay)
+            res = await self._solve_item_on_page(page, item, direct_api=direct_api)
+            if self._is_rate_limited_result(res):
+                self._record_rate_limit(
+                    item.get("title", ""),
+                    item.get("url", ""),
+                    res.get("protection_reason", "too-many-requests"),
+                    item.get("_course_url", ""),
+                )
+                self._switch_to_sequential_mode()
+                if self.rate_limit_cooldown > 0:
+                    await asyncio.sleep(self.rate_limit_cooldown)
+                # Retry once sequentially in pure DOM mode (no direct API burst)
+                res = await self._solve_item_on_page(page, item, direct_api=None)
+            seq_results.append(res)
+        return seq_results
+
     async def _solve_items_with_pool(
         self,
         context,
@@ -423,16 +514,21 @@ class CourseOrchestrator:
         Four-tab-max policy (user default): at most max_concurrency
         worker tabs, queue-fed in list order, so a short list runs all
         together and a long list keeps every tab busy until the queue
-        drains. Failed quizzes are re-attempted until they pass (the
-        same rounds as before); passed quizzes are never retaken.
+        drains. If Coursera rate-limiting ('too-many-requests') is detected,
+        automatically falls back to single-tab sequential mode.
+        Failed quizzes are re-attempted until they pass (the same rounds
+        as before); passed quizzes are never retaken.
         """
         results = []
         # 2. Multi-Tab Parallel Execution across pending assignments / modules
-        num_workers = min(self.max_concurrency, len(items))
+        effective_concurrency = 1 if self.execution_mode == "sequential_fallback" else self.max_concurrency
+        num_workers = min(effective_concurrency, len(items))
         if num_workers <= 1:
-            for item in items:
-                res = await self._solve_item_on_page(page, item, direct_api=direct_api)
-                results.append(res)
+            results = await self._run_items_sequentially(
+                page,
+                items,
+                direct_api=None if self.execution_mode == "sequential_fallback" else direct_api,
+            )
         else:
             worker_pages = [page]
             for _ in range(num_workers - 1):
@@ -466,6 +562,29 @@ class CourseOrchestrator:
                     await w_page.close()
                 except Exception:
                     pass
+
+            # Detect if Coursera rate-limiting hit any assignment; if so,
+            # record it and switch to sequential single-tab mode for retry.
+            rate_limited_results = [r for r in results if self._is_rate_limited_result(r)]
+            if rate_limited_results:
+                self._switch_to_sequential_mode()
+                for r in rate_limited_results:
+                    self._record_rate_limit(
+                        r.get("title", ""),
+                        r.get("url", ""),
+                        r.get("protection_reason", "too-many-requests"),
+                    )
+                if self.rate_limit_cooldown > 0:
+                    await asyncio.sleep(self.rate_limit_cooldown)
+                rl_keys = {(r.get("title"), r.get("url")) for r in rate_limited_results}
+                retry_items = [it for it in items if (it.get("title"), it.get("url")) in rl_keys]
+                if retry_items:
+                    retried = await self._run_items_sequentially(page, retry_items, direct_api=None)
+                    retried_map = {(r.get("title"), r.get("url")): r for r in retried}
+                    results = [
+                        retried_map.get((r.get("title"), r.get("url")), r)
+                        for r in results
+                    ]
 
         # NOTE: no purge_all() here - other runs may share the same cache
         # directory. Cleanup is explicit (CLI clean) or per-quiz.
@@ -523,20 +642,34 @@ class CourseOrchestrator:
 
             # 1. Syllabus Crawl
             crawler = SyllabusCrawler(page=page)
+            if hasattr(crawler, "rate_limit_cooldown"):
+                crawler.rate_limit_cooldown = self.rate_limit_cooldown
             plan = await crawler.crawl_course_assignments(course_url)
+            if plan.get("rate_limited"):
+                self._record_rate_limit(
+                    plan.get("course_slug", "course_assignments"),
+                    course_url,
+                    plan.get("rate_limit_reason", "too-many-requests"),
+                    course_url,
+                )
+                self._switch_to_sequential_mode()
             pending_items = plan.get("execution_plan", [])
 
             if not pending_items:
-                return {
-                    "status": "already_completed",
+                out = {
+                    "status": "rate_limited" if plan.get("rate_limited") else "already_completed",
                     "course": plan.get("course_slug"),
                     "completed_items": plan.get("completed_count"),
-                    "pending_items": 0
+                    "pending_items": 0,
+                    "execution_mode": self.execution_mode,
+                    "switched_to_sequential": self.execution_mode == "sequential_fallback",
+                    "rate_limited_assignments": list(self.rate_limited_assignments),
                 }
+                return out
 
             results = []
             direct_api = None
-            if prefer_direct_api:
+            if prefer_direct_api and self.execution_mode != "sequential_fallback":
                 try:
                     direct_api = await CourseraDirectAPI.from_page(page)
                 except Exception:
@@ -548,6 +681,9 @@ class CourseOrchestrator:
                 "status": "completed",
                 "course": plan.get("course_slug"),
                 "total_processed": len(results),
+                "execution_mode": self.execution_mode,
+                "switched_to_sequential": self.execution_mode == "sequential_fallback",
+                "rate_limited_assignments": list(self.rate_limited_assignments),
                 "items": results
             }
 
@@ -574,8 +710,21 @@ class CourseOrchestrator:
             page = await _dedicated_page(context, spec_url)
 
             crawler = SyllabusCrawler(page=page)
+            if hasattr(crawler, "rate_limit_cooldown"):
+                crawler.rate_limit_cooldown = self.rate_limit_cooldown
             all_courses = await crawler.crawl_specialization_courses(spec_url)
             if not all_courses:
+                if getattr(crawler, "last_rate_limit", None):
+                    rl = crawler.last_rate_limit
+                    self._record_rate_limit("Specialization Page", rl.get("url", spec_url), rl.get("reason", "too-many-requests"))
+                    self._switch_to_sequential_mode()
+                    return {
+                        "error": f"No courses found on specialization page: {spec_url}",
+                        "rate_limited": True,
+                        "execution_mode": self.execution_mode,
+                        "switched_to_sequential": True,
+                        "rate_limited_assignments": list(self.rate_limited_assignments),
+                    }
                 return {"error": f"No courses found on specialization page: {spec_url}"}
 
             target_courses = all_courses[:max_courses] if max_courses else all_courses
@@ -594,6 +743,8 @@ class CourseOrchestrator:
 
             async def verify_course(c_info):
                 plan = await verify_crawler.crawl_course_assignments(c_info["url"])
+                if plan.get("rate_limited"):
+                    return False
                 return len(plan.get("execution_plan", [])) == 0
 
             # NOTE: no purge_all() here - other runs may share the same cache
@@ -655,5 +806,8 @@ class CourseOrchestrator:
                     for c in remaining
                 ],
                 "passes": passes,
+                "execution_mode": self.execution_mode,
+                "switched_to_sequential": self.execution_mode == "sequential_fallback",
+                "rate_limited_assignments": list(self.rate_limited_assignments),
                 "details": all_details
             }
