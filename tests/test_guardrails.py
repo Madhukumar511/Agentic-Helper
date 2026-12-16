@@ -21,9 +21,13 @@ class TestGuardrails(unittest.TestCase):
         os.environ.pop("AGENTIC_STRICT_GUARDRAILS", None)
 
     def test_default_mode_allows_http_domains_and_blocks_bad_schemes(self):
-        ok_lms, _ = validate_url("https://www.coursera.org/learn/test")
-        ok_other, warn = validate_url("https://leetcode.com/problemset/")
+        ok_lms, warn_lms = validate_url("https://www.coursera.org/learn/test")
+        ok_lc, warn_lc = validate_url("https://leetcode.com/problemset/")
+        ok_other, warn = validate_url("https://example.org/test")
         self.assertTrue(ok_lms)
+        self.assertEqual(warn_lms, "")
+        self.assertTrue(ok_lc)
+        self.assertEqual(warn_lc, "")
         self.assertTrue(ok_other)
         self.assertIn("not in default LMS allowlist", warn)
 

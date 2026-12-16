@@ -18,6 +18,7 @@ DEFAULT_ALLOWED_DOMAINS = (
     "blackboard.com",
     "docs.google.com",
     "forms.gle",
+    "leetcode.com",
     "127.0.0.1",
     "localhost",
 )
