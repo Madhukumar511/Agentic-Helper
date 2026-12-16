@@ -1,12 +1,12 @@
 ---
 name: agentic-helper
-description: Universal LMS and Web Assessment Automation Engine. Automatically bootstraps dependencies, launches browser with remote debugging port 9222, connects to Coursera/Canvas, waits for login if needed, extracts questions, solves domain/graph/theory problems, and submits quizzes across Coursera, Canvas, Moodle, Blackboard, Google Forms, and custom web assessments. Supports multi-tab parallel workers. Use whenever the user types /agentic-helper, /agentic-helper multiworker, "solve quiz", "complete assessment", "do coursera quiz", "automate exam", or asks the agent to autonomously complete an online assessment.
+description: Universal LMS QA & E2E Course Testing Engine for course authors, instructors, and QA engineers. Automatically bootstraps dependencies, launches browser with remote debugging port 9222, connects to authorized Coursera/Canvas/Moodle/Blackboard/Google Forms staging & course environments, extracts DOM/REST schemas, validates question rendering, runs multi-tab E2E assessment & rubric QA checks, and cleans up test artifacts. Use whenever the user types /agentic-helper, /agentic-helper multiworker, "test lms", "qa course", "verify assessment", "run lms e2e", or asks to run automated QA on an authorized course or form flow.
 ---
 
-# Agentic-Helper: Autonomous LMS Assessment Engine
+# Agentic-Helper: LMS QA & E2E Course Testing Engine
 
-When invoked (via `/agentic-helper`, course URLs, or assessment requests), take **100% autonomous end-to-end responsibility**. 
-The human user does **NOT** need to run any terminal commands or install anything manually.
+When invoked (via `/agentic-helper`, authorized course URLs, or QA test requests), execute the **end-to-end LMS QA verification workflow** against the user's authorized test/staging or course environment. 
+The human QA engineer does **NOT** need to run any terminal commands or install anything manually.
 
 > [!CAUTION]
 > **IMMUTABLE ENGINE LAW: ZERO SCRATCH PYTHON FILES**

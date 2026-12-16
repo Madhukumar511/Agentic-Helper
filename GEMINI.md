@@ -1,16 +1,16 @@
-# GEMINI.md — Antigravity IDE & Gemini Assistant Guide
+# GEMINI.md — Antigravity IDE & Gemini Assistant Guide (LMS QA & E2E Testing)
 
-This document defines how **Google Antigravity IDE** and **Gemini Coding Agents** interact with **Agentic-Helper**.
+This document defines how **Google Antigravity IDE** and **Gemini Coding Agents** operate **Agentic-Helper** for authorized LMS QA, course authoring verification, and end-to-end form testing.
 
 ---
 
 ## ⚡ Slash Command: `/agentic-helper` (Zero Human Terminal Setup)
 
-When the user types `/agentic-helper [course_url]`, or asks you to *"solve quiz"* / *"complete assessment"*:
+When the user types `/agentic-helper [course_url]`, or asks to *"test lms"*, *"qa course"*, or *"verify assessment flow"*:
 1. **Self-Healing Setup (Silent)**: Verify dependencies; if missing, install them automatically (`pip install -e . && python -m playwright install chromium`).
 2. **Auto-Launch & Navigate Browser**: Ensure Chrome/Edge is listening on 9222 and navigated to the target URL using `quiz_pilot.browser_launcher.ensure_browser(url)` (which opens and navigates the link automatically across Windows, Linux, and macOS).
 3. **Login Gate**: If Coursera shows a login screen, ask the user to log in and say "continue". If already logged in, proceed immediately!
-4. **Operate entirely in-memory**: Never write one-off course scripts (e.g., `solve_hw.py`) to disk! Use `CourseraAdapter` or native MCP tools directly.
+4. **MCP-First with In-Memory Fallback**: Prefer `agentic-helper` MCP tools (`launch_browser`, `extract_questions`, `solve_batch`, `submit_assessment`, `get_feedback`, `smart_multiworker`, `auto_complete_entire_course`, `purge_cache`); if an MCP tool hits a UI edge case, fall back cleanly to in-memory `quiz_pilot` / Playwright CDP (`python -` stdin), never writing scratch `.py` files (`solve_hw.py`). `quiz_pilot/guardrails.py` runs soft-warn by default (`AGENTIC_STRICT_GUARDRAILS=1` for strict mode).
 5. **The 15 Immutable Agent Rules (Strictly Enforced)**:
    - **Rule 1 (Pure In-Memory Engine Law)**: Zero scratch scripts (`solve_*.py`), zero `/tmp` builds, zero ad-hoc shell compiles.
    - **Rule 2 (ZERO External Git Cloning Law)**: Never run `git clone` to pull random student repositories for course assignments.

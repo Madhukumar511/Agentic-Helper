@@ -1,8 +1,8 @@
-# CLAUDE.md — Agent Guidelines & Immutable Laws for Agentic-Helper
+# CLAUDE.md — Agent Guidelines & Immutable Laws for Agentic-Helper (LMS QA & E2E Testing)
 
 ## 🚀 Primary Objective
-Autonomous LMS and Web Assessment Automation Engine for Coursera, Canvas, Moodle, Blackboard, and Google Forms.
-Enforces zero human terminal setup, multi-tab parallel workers, and self-healing execution.
+Authorized LMS QA & E2E Course Verification Engine for Coursera, Canvas, Moodle, Blackboard, and Google Forms.
+Enforces zero human terminal setup, multi-tab parallel QA workers, and self-healing execution for course authors, instructors, and QA engineers.
 
 ---
 

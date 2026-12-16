@@ -15,6 +15,7 @@ import urllib.request
 import urllib.error
 import urllib.parse
 from typing import Optional, List, Tuple
+from quiz_pilot.guardrails import validate_url
 
 
 CDP_DEFAULT_PORT = 9222
@@ -40,6 +41,10 @@ def open_url_in_running_browser(url: str, port: int = CDP_DEFAULT_PORT) -> bool:
     """
     if not url:
         return True
+
+    ok_url, _ = validate_url(url)
+    if not ok_url:
+        return False
 
     # Normalize url for comparison
     clean_url = url.split("?")[0].rstrip("/").lower()
@@ -210,6 +215,10 @@ def launch_browser(url: Optional[str] = None, port: int = CDP_DEFAULT_PORT) -> T
     """
     Launches a Chromium browser on the remote debugging port with an isolated profile.
     """
+    if url:
+        ok_url, reason = validate_url(url)
+        if not ok_url:
+            return False, reason
     if is_browser_running(port):
         if url:
             open_url_in_running_browser(url, port)

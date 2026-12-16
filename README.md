@@ -1,7 +1,7 @@
 # Agentic-Helper 🚀
 
-> **The Universal LMS & Online Assessment Automation Engine for Autonomous AI Agents**  
-> Connect any AI coding agent (**Google Antigravity IDE**, **Cursor**, **Claude Code**, **OpenAI Codex**) to your live browser session to reliably inspect, solve, and submit assessments across **Coursera**, **Canvas**, **Moodle**, **Blackboard**, and **Google Forms** with sub-second speed, zero human intervention, and multi-tab concurrency.
+> **The Universal LMS QA & E2E Course Testing Engine for Autonomous AI Agents**  
+> Connect any AI coding agent (**Google Antigravity IDE**, **Cursor**, **Claude Code**, **OpenAI Codex**) to your live browser session to reliably inspect, validate, and end-to-end test course assessments, rubrics, and forms across **Coursera**, **Canvas**, **Moodle**, **Blackboard**, and **Google Forms** with sub-second speed, zero human intervention, and multi-tab concurrency.
 
 [![GitHub License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-brightgreen.svg)](https://python.org)

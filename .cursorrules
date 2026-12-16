@@ -1,4 +1,4 @@
-# Cursor Rules for Agentic-Helper (15 Immutable Strict Rules)
+# Cursor Rules for Agentic-Helper — LMS QA & E2E Testing (15 Immutable Strict Rules)
 
 - Rule 1 (Pure In-Memory Engine Law): NEVER write one-off course scripts (e.g. solve_*.py, check.py, dump.py) or unpack zips to /tmp. All quiz solving must run in-memory via CourseraAdapter, FastAttemptManager, or MCP tools.
 - Rule 2 (ZERO External Git Cloning Law): NEVER run git clone to pull random student repositories from GitHub for course assignments. Implement solutions cleanly in-memory.

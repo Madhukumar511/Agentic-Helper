@@ -1,4 +1,4 @@
-# GitHub Copilot Instructions for Agentic-Helper (15 Immutable Strict Rules)
+# GitHub Copilot Instructions for Agentic-Helper — LMS QA & E2E Testing (15 Immutable Strict Rules)
 
 - **Rule 1 (Pure In-Memory Engine Law)**: Never create one-off scripts like solve_*.py, check.py, or unpack zips to /tmp. Execute all operations in-memory using quiz_pilot built-in classes or native MCP tools.
 - **Rule 2 (ZERO External Git Cloning Law)**: Never run git clone to pull random student repositories from GitHub for course assignments. Implement solutions cleanly in-memory.
