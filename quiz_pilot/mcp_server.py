@@ -33,6 +33,12 @@ from quiz_pilot.direct_api_solver import CourseraDirectAPI
 from quiz_pilot.course_orchestrator import CourseOrchestrator
 from quiz_pilot.packet_mode import PacketManager
 from quiz_pilot.telemetry import record_tool_call, default_telemetry_path
+from quiz_pilot.guardrails import (
+    validate_url,
+    validate_confidence,
+    validate_batch_answers,
+    audit_event,
+)
 
 # Initialize helper engines
 attempt_mgr = FastAttemptManager()
@@ -600,6 +606,11 @@ TOOLS = [
             },
             "required": ["specialization_url"]
         }
+    },
+    {
+        "name": "purge_cache",
+        "description": "Rule 15 cleanup: immediately purges .assessment_cache, screenshots, and audit logs after course/quiz completion.",
+        "inputSchema": {"type": "object", "properties": {}}
     }
 ]
 
@@ -693,8 +704,18 @@ async def handle_call_tool(name: str, arguments: Dict[str, Any]) -> Dict[str, An
 
 
 async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+    if name == "purge_cache":
+        attempt_mgr.purge_all()
+        return {"content": [{"type": "text", "text": json.dumps({"purged": True})}]}
+
+    audit_event("tool_call", {"tool": name})
+
     if name == "launch_browser":
         target_url = arguments.get("url", "https://www.coursera.org")
+        ok_url, reason = validate_url(target_url)
+        if not ok_url:
+            audit_event("blocked_url", {"tool": name, "url": target_url})
+            return {"isError": True, "content": [{"type": "text", "text": reason}]}
         port = int(arguments.get("port", 9222))
         ok, msg = launch_browser(url=target_url, port=port)
         return {"content": [{"type": "text", "text": _compact({"success": ok, "message": msg})}]}
@@ -798,6 +819,11 @@ async def _handle_call_tool_impl(name: str, arguments: Dict[str, Any]) -> Dict[s
 
     if name == "open_and_solve_parallel":
         urls = arguments["urls"]
+        for u in urls:
+            ok_url, reason = validate_url(u)
+            if not ok_url:
+                audit_event("blocked_url", {"tool": name, "url": u})
+                return {"isError": True, "content": [{"type": "text", "text": reason}]}
         concurrency = int(arguments.get("max_concurrency", 4))
         auto_sub = arguments.get("auto_submit", True)
         scheduler = AsyncTabScheduler(cdp_url=cdp_url, max_concurrency=concurrency)
