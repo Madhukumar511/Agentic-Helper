@@ -46,6 +46,31 @@ class SyllabusCrawler:
         except Exception:
             await asyncio.sleep(2.0)
 
+        landed_url = getattr(self.page, "url", "") or ""
+        on_assignments_view = "/home/assignments" in landed_url
+        if not on_assignments_view:
+            is_marketing = await self.page.evaluate('''() => {
+                const txt = (document.body?.innerText || '').toLowerCase();
+                return txt.includes("when you enroll in this course")
+                    || txt.includes("already enrolled")
+                    || !!document.querySelector('button[data-e2e="enroll-button"]')
+                    || Array.from(document.querySelectorAll('button')).some(
+                        b => /^enroll\\b/i.test((b.innerText || '').trim())
+                    );
+            }''')
+            if is_marketing:
+                return {
+                    "course_slug": course_slug,
+                    "enrolled": False,
+                    "status": "NOT_ENROLLED",
+                    "landed_url": landed_url,
+                    "total_items": 0,
+                    "completed_count": 0,
+                    "pending_count": 0,
+                    "all_items": [],
+                    "execution_plan": [],
+                }
+
         items = await self.page.evaluate('''() => {
             const results = [];
             const rows = Array.from(document.querySelectorAll('tr, div[role="row"], div[data-testid*="assignment"]'));
@@ -114,6 +139,9 @@ class SyllabusCrawler:
 
         return {
             "course_slug": course_slug,
+            "enrolled": True if (deduped or on_assignments_view) else False,
+            "status": "ok" if (deduped or on_assignments_view) else "NOT_ENROLLED",
+            "landed_url": landed_url,
             "total_items": len(deduped),
             "completed_count": len(deduped) - len(incomplete),
             "pending_count": len(incomplete),

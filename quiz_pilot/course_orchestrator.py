@@ -21,6 +21,15 @@ from quiz_pilot.programming_solver import ProgrammingAssignmentManager
 from quiz_pilot.lms_adapters import get_lms_adapter
 from quiz_pilot.attempt_protector import FastAttemptManager
 from quiz_pilot.browser_launcher import ensure_browser_visible_once
+from quiz_pilot.completion_ledger import CompletionLedger, archive_completed_course
+
+
+def _slug_from_url(url: str) -> str:
+    clean = (url or "").split("?")[0].rstrip("/")
+    for marker in ("/learn/", "/specializations/"):
+        if marker in clean:
+            return clean.split(marker, 1)[1].split("/", 1)[0]
+    return clean.rsplit("/", 1)[-1] if "/" in clean else clean
 
 async def _dedicated_page(context, url_hint: str):
     """Returns a page this orchestrator may safely navigate: an existing page
@@ -515,6 +524,11 @@ class CourseOrchestrator:
         2. Solves quizzes, programming assignments, and peer reviews
         3. Returns overall completion report
         """
+        ledger = CompletionLedger()
+        course_slug_hint = _slug_from_url(course_url)
+        if ledger.is_course_completed(course_slug_hint):
+            return {"status": "ALREADY_PASSED", "summary": ledger.summary_text()}
+
         ensure_browser_visible_once()
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(self.cdp_url)
@@ -524,12 +538,37 @@ class CourseOrchestrator:
             # 1. Syllabus Crawl
             crawler = SyllabusCrawler(page=page)
             plan = await crawler.crawl_course_assignments(course_url)
-            pending_items = plan.get("execution_plan", [])
+            slug = plan.get("course_slug") or course_slug_hint
+            if plan.get("enrolled") is False or plan.get("status") == "NOT_ENROLLED":
+                return {
+                    "status": "NOT_ENROLLED",
+                    "course": slug,
+                    "landed_url": plan.get("landed_url", ""),
+                    "total_items": 0,
+                    "pending_items": 0,
+                }
+            if ledger.is_course_completed(slug):
+                return {"status": "ALREADY_PASSED", "summary": ledger.summary_text()}
+            pending_items = [
+                it for it in plan.get("execution_plan", [])
+                if not ledger.is_item_completed(slug, it.get("title", ""))
+            ]
 
             if not pending_items:
+                if plan.get("total_items", 0) > 0:
+                    already_passed = [
+                        {
+                            "type": it.get("type", "quiz"),
+                            "title": it.get("title", ""),
+                            "score_pct": it.get("score_pct"),
+                            "attempts": 1,
+                        }
+                        for it in plan.get("all_items", [])
+                    ]
+                    ledger.record_course(slug=slug, title=slug, items=already_passed)
                 return {
-                    "status": "already_completed",
-                    "course": plan.get("course_slug"),
+                    "status": "already_completed" if plan.get("total_items", 0) > 0 else "no_graded_items",
+                    "course": slug,
                     "completed_items": plan.get("completed_count"),
                     "pending_items": 0
                 }
@@ -544,10 +583,36 @@ class CourseOrchestrator:
 
             results = await self._solve_items_with_pool(context, page, pending_items, direct_api)
 
+            attempt_mgr = FastAttemptManager()
+            passed_items = []
+            for r in results:
+                if r.get("passed") or r.get("status") in ("passed", "completed", "ALREADY_PASSED"):
+                    item_rec = {
+                        "type": r.get("type", "quiz"),
+                        "title": r.get("title", ""),
+                        "score_pct": r.get("score_pct"),
+                        "attempts": r.get("attempts", 1),
+                    }
+                    passed_items.append(item_rec)
+                    ledger.record_item(slug=slug, item=item_rec, attempt_mgr=attempt_mgr)
+
+            if results and len(passed_items) == len(results) and plan.get("total_items", 0) > 0:
+                quiz_ids = [r.get("title", "") for r in results if r.get("title")]
+                archive_completed_course(
+                    ledger.ledger_path,
+                    attempt_mgr,
+                    slug=slug,
+                    title=slug,
+                    items=passed_items,
+                    quiz_ids=quiz_ids,
+                )
+
             return {
-                "status": "completed",
-                "course": plan.get("course_slug"),
+                "status": "completed" if len(passed_items) == len(results) else "incomplete",
+                "course": slug,
+                "total_items": plan.get("total_items", 0),
                 "total_processed": len(results),
+                "passed_count": len(passed_items),
                 "items": results
             }
 
@@ -567,6 +632,11 @@ class CourseOrchestrator:
         one; passes repeat until every course verifies or a pass makes
         no progress.
         """
+        ledger = CompletionLedger()
+        spec_slug = _slug_from_url(spec_url)
+        if ledger.is_course_completed(spec_slug):
+            return {"status": "ALREADY_PASSED", "summary": ledger.summary_text()}
+
         ensure_browser_visible_once()
         async with async_playwright() as p:
             browser = await p.chromium.connect_over_cdp(self.cdp_url)
@@ -579,6 +649,12 @@ class CourseOrchestrator:
                 return {"error": f"No courses found on specialization page: {spec_url}"}
 
             target_courses = all_courses[:max_courses] if max_courses else all_courses
+            target_courses = [
+                c for c in target_courses
+                if not ledger.is_course_completed(_slug_from_url(c.get("url", "")))
+            ]
+            if not target_courses:
+                return {"status": "ALREADY_PASSED", "summary": ledger.summary_text()}
 
             direct_api = None
             if prefer_direct_api:
@@ -594,7 +670,11 @@ class CourseOrchestrator:
 
             async def verify_course(c_info):
                 plan = await verify_crawler.crawl_course_assignments(c_info["url"])
-                return len(plan.get("execution_plan", [])) == 0
+                if plan.get("enrolled") is False or plan.get("status") == "NOT_ENROLLED":
+                    return False, plan
+                if plan.get("total_items", 0) == 0:
+                    return False, plan
+                return len(plan.get("execution_plan", [])) == 0, plan
 
             # NOTE: no purge_all() here - other runs may share the same cache
             # directory. Cleanup is explicit or per-quiz only.
@@ -608,15 +688,27 @@ class CourseOrchestrator:
             # memory state.
             remaining = list(target_courses)
             all_details = []
+            not_enrolled = []
+            attempt_mgr = FastAttemptManager()
             passes = 0
             prev_remaining = None
             while remaining and passes < 3:
                 passes += 1
                 queued = []
+                not_enrolled = []
                 for c_info in remaining:
                     plan = await crawler.crawl_course_assignments(c_info["url"])
-                    slug = plan.get("course_slug") or ""
+                    slug = plan.get("course_slug") or _slug_from_url(c_info.get("url", ""))
+                    if plan.get("enrolled") is False or plan.get("status") == "NOT_ENROLLED":
+                        not_enrolled.append({
+                            "title": c_info.get("title"),
+                            "url": c_info.get("url"),
+                            "status": "NOT_ENROLLED",
+                        })
+                        continue
                     for it in plan.get("execution_plan", []):
+                        if ledger.is_item_completed(slug, it.get("title", "")):
+                            continue
                         title = it.get("title", "")
                         if slug and not title.endswith(f"[{slug}]"):
                             it["title"] = f"{title} [{slug}]"
@@ -625,6 +717,24 @@ class CourseOrchestrator:
                         queued.append(it)
                 if queued:
                     results = await self._solve_items_with_pool(context, page, queued, direct_api)
+                    for r in results:
+                        if r.get("passed") or r.get("status") in ("passed", "completed", "ALREADY_PASSED"):
+                            r_title = r.get("title", "")
+                            r_slug = ""
+                            if r_title.endswith("]") and " [" in r_title:
+                                r_slug = r_title.rsplit(" [", 1)[1][:-1]
+                            if r_slug:
+                                ledger.record_item(
+                                    slug=r_slug,
+                                    item={
+                                        "type": r.get("type", "quiz"),
+                                        "title": r_title,
+                                        "score_pct": r.get("score_pct"),
+                                        "attempts": r.get("attempts", 1),
+                                    },
+                                    specialization=spec_slug,
+                                    attempt_mgr=attempt_mgr,
+                                )
                     all_details.append({
                         "pass": passes,
                         "courses_attempted": [c.get("title") for c in remaining],
@@ -633,11 +743,32 @@ class CourseOrchestrator:
                 still = []
                 for c_info in remaining:
                     try:
-                        done = await verify_course(c_info)
+                        done, v_plan = await verify_course(c_info)
                     except Exception:
-                        done = False
+                        done, v_plan = False, {}
                     if not done:
                         still.append(c_info)
+                    else:
+                        c_slug = _slug_from_url(c_info.get("url", ""))
+                        c_items = [
+                            {
+                                "type": it.get("type", "quiz"),
+                                "title": it.get("title", ""),
+                                "score_pct": it.get("score_pct"),
+                                "attempts": 1,
+                            }
+                            for it in v_plan.get("all_items", [])
+                        ]
+                        c_qids = [it["title"] for it in c_items if it.get("title")]
+                        archive_completed_course(
+                            ledger.ledger_path,
+                            attempt_mgr,
+                            slug=c_slug,
+                            title=c_info.get("title") or c_slug,
+                            items=c_items,
+                            quiz_ids=c_qids,
+                            specialization=spec_slug,
+                        )
                 if prev_remaining is not None and len(still) >= prev_remaining:
                     remaining = still
                     break  # a full pass made no progress - report honestly, do not spin
@@ -645,13 +776,19 @@ class CourseOrchestrator:
                 remaining = still
 
             completed = [c for c in target_courses if c not in remaining]
+            not_enrolled_urls = {x["url"] for x in not_enrolled}
             return {
                 "specialization": spec_url,
-                "status": "completed" if not remaining else "incomplete",
+                "status": "completed" if not remaining else ("NOT_ENROLLED" if len(not_enrolled) == len(remaining) and remaining else "incomplete"),
                 "total_courses_in_spec": len(all_courses),
                 "courses_completed": len(completed),
+                "not_enrolled_courses": not_enrolled,
                 "remaining_courses": [
-                    {"title": c.get("title"), "url": c.get("url")}
+                    {
+                        "title": c.get("title"),
+                        "url": c.get("url"),
+                        "status": "NOT_ENROLLED" if c.get("url") in not_enrolled_urls else "incomplete",
+                    }
                     for c in remaining
                 ],
                 "passes": passes,
